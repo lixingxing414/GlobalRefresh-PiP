@@ -34,30 +34,13 @@ final class MetricKitLogger: NSObject, MXMetricManagerSubscriber {
         isStarted = true
         MXMetricManager.shared.add(self)
         importPastPayloads()
-        if #available(iOS 27.0, *) {
-            let bridge = IOS27MetricKitBridge(
-                onMetricReport: { [weak self] report in
-                    self?.handleModernMetricReport(report)
-                },
-                onDiagnosticReport: { [weak self] report in
-                    self?.handleModernDiagnosticReport(report)
-                }
-            )
-            bridge.start()
-            modernBridge = bridge
-            AppDebugLogger.log("MetricKit订阅已启动：旧版兼容通道 + iOS27新通道")
-        } else {
-            AppDebugLogger.log("MetricKit订阅已启动：旧版兼容通道")
-        }
+        AppDebugLogger.log("MetricKit订阅已启动：旧版兼容通道")
     }
 
     func stop() {
         guard isStarted else { return }
         isStarted = false
         MXMetricManager.shared.remove(self)
-        if #available(iOS 27.0, *) {
-            (modernBridge as? IOS27MetricKitBridge)?.stop()
-        }
         modernBridge = nil
     }
 
@@ -192,93 +175,6 @@ final class MetricKitLogger: NSObject, MXMetricManagerSubscriber {
         defaults.set(fingerprints, forKey: storageFingerprintsKey)
     }
 
-    @available(iOS 27.0, *)
-    private func handleModernMetricReport(_ report: MetricReport) {
-        guard AppDebugLogger.isDebugModeEnabled else { return }
-        let data = try? JSONEncoder().encode(report)
-        let summary = modernMetricSummary(report)
-        let range = formatDateRange(report.timeRange)
-        let environment = report.environment.map {
-            "系统=\($0.osVersion),设备=\($0.deviceType),版本=\($0.latestApplicationVersion)(\($0.applicationBuildVersion)),低电量模式=\($0.lowPowerModeEnabled)"
-        } ?? "环境信息不可用"
-        let event = "[iOS27 MetricManager指标] 时间=\(range)；\(environment)；\(summary)"
-        appendModernEvent(event, fingerprintData: data)
-        storageLock.lock()
-        UserDefaults.standard.set(
-            "最近指标时间=\(range)；\(summary)",
-            forKey: modernStatusKey
-        )
-        storageLock.unlock()
-        if let data {
-            appendPayloads([data], source: "iOS27 MetricManager指标")
-        }
-        AppDebugLogger.logCritical("iOS27 MetricManager收到指标：\(summary)")
-    }
-
-    @available(iOS 27.0, *)
-    private func handleModernDiagnosticReport(_ report: DiagnosticReport) {
-        guard AppDebugLogger.isDebugModeEnabled else { return }
-        let data = try? JSONEncoder().encode(report)
-        let kind: String
-        switch report.result {
-        case .crash: kind = "崩溃"
-        case .hang: kind = "卡顿"
-        case .cpuException: kind = "CPU异常"
-        case .diskWriteException: kind = "磁盘写入异常"
-        case .appLaunch: kind = "启动诊断"
-        case .memoryException: kind = "内存异常"
-        @unknown default: kind = "未知诊断"
-        }
-        let range = formatDateRange(report.timeRange)
-        let environment = "系统=\(report.environment.osVersion),设备=\(report.environment.deviceType),版本=\(report.environment.applicationVersion)(\(report.environment.applicationBuildVersion)),低电量模式=\(report.environment.lowPowerModeEnabled)"
-        let event = "[iOS27 MetricManager诊断] 类型=\(kind)；时间=\(range)；\(environment)"
-        appendModernEvent(event, fingerprintData: data)
-        if let data {
-            appendPayloads([data], source: "iOS27 MetricManager诊断：\(kind)")
-        }
-        AppDebugLogger.logCritical("iOS27 MetricManager收到诊断：类型=\(kind)，时间=\(range)")
-    }
-
-    @available(iOS 27.0, *)
-    private func modernMetricSummary(_ report: MetricReport) -> String {
-        var counts: [String: Int] = [:]
-
-        func add(_ name: String, _ value: Int) {
-            guard value > 0 else { return }
-            counts[name, default: 0] += value
-        }
-
-        let values = report.stateEntries.flatMap { $0.values } + report.intervalEntries.flatMap { $0.values }
-        for value in values {
-            switch value {
-            case .backgroundTermination(let metric):
-                add("后台正常终止", metric.normalTerminationCount)
-                add("后台内存限制", metric.memoryLimitTerminationCount)
-                add("后台CPU过高", metric.highCPUTerminationCount)
-                add("后台系统压力", metric.systemPressureTerminationCount)
-                add("后台非法内存访问", metric.badAccessTerminationCount)
-                add("后台异常终止", metric.abnormalTerminationCount)
-                add("后台非法指令", metric.illegalInstructionTerminationCount)
-                add("后台Watchdog", metric.watchdogTerminationCount)
-                add("后台文件锁", metric.fileLockTerminationCount)
-                add("后台任务超时", metric.taskTimeoutTerminationCount)
-            case .foregroundTermination(let metric):
-                add("前台正常终止", metric.normalTerminationCount)
-                add("前台内存限制", metric.memoryLimitTerminationCount)
-                add("前台非法内存访问", metric.badAccessTerminationCount)
-                add("前台异常终止", metric.abnormalTerminationCount)
-                add("前台非法指令", metric.illegalInstructionTerminationCount)
-                add("前台Watchdog", metric.watchdogTerminationCount)
-            default:
-                continue
-            }
-        }
-
-        guard !counts.isEmpty else {
-            return "未发现后台/前台终止计数"
-        }
-        return counts.keys.sorted().map { "\($0)=\(counts[$0] ?? 0)" }.joined(separator: "，")
-    }
 
     private func appendModernEvent(_ event: String, fingerprintData: Data?) {
         storageLock.lock()
@@ -438,43 +334,3 @@ final class MetricKitLogger: NSObject, MXMetricManagerSubscriber {
     }
 }
 
-@available(iOS 27.0, *)
-private final class IOS27MetricKitBridge {
-    private let manager = MetricManager()
-    private let onMetricReport: (MetricReport) -> Void
-    private let onDiagnosticReport: (DiagnosticReport) -> Void
-    private var metricTask: Task<Void, Never>?
-    private var diagnosticTask: Task<Void, Never>?
-
-    init(
-        onMetricReport: @escaping (MetricReport) -> Void,
-        onDiagnosticReport: @escaping (DiagnosticReport) -> Void
-    ) {
-        self.onMetricReport = onMetricReport
-        self.onDiagnosticReport = onDiagnosticReport
-    }
-
-    func start() {
-        guard metricTask == nil, diagnosticTask == nil else { return }
-        let manager = self.manager
-        metricTask = Task { [weak self] in
-            for await report in manager.metricReports {
-                guard !Task.isCancelled else { break }
-                self?.onMetricReport(report)
-            }
-        }
-        diagnosticTask = Task { [weak self] in
-            for await report in manager.diagnosticReports {
-                guard !Task.isCancelled else { break }
-                self?.onDiagnosticReport(report)
-            }
-        }
-    }
-
-    func stop() {
-        metricTask?.cancel()
-        diagnosticTask?.cancel()
-        metricTask = nil
-        diagnosticTask = nil
-    }
-}
