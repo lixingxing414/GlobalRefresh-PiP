@@ -1,21 +1,29 @@
 name: Build unsigned IPA
 
 on:
+  workflow_dispatch:
   push:
     branches: [master]
-  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Toolchain
+      - name: Show available Xcodes
         run: |
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version || true
+          xcrun --sdk iphoneos --show-sdk-version || true
+
+      - name: Select newest Xcode
+        run: |
+          NEWEST=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "using $NEWEST"
+          sudo xcode-select -s "$NEWEST"
           xcodebuild -version
-          sw_vers
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Install CocoaPods deps if missing
