@@ -377,6 +377,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var pipRuntimeTimer: Timer?
     private var lastScrollTimestamp: CFTimeInterval?
     private var lastFPSProbeTimestamp: CFTimeInterval?
+    private var frameRateTextTimer: Timer?
+    private var lastRenderedFrameRateText = ""
     private var lastPlayerLayerActivityNudgeAt: CFTimeInterval = 0
     private var lastClockTimestamp: CFTimeInterval?
     private var lastClockNetworkTimestamp: CFTimeInterval?
@@ -2167,7 +2169,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         pipContentTapGesture = tapGesture
 
         textView = UITextView()
-        textView.text = originalPiPText
+        textView.text = frameRatePiPText
         textView.backgroundColor = .black
         textView.textColor = .white
         textView.isUserInteractionEnabled = false
@@ -2219,6 +2221,58 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     private var originalPiPText: String {
         let line = L10n.text("悬浮窗运行中", "Floating window running")
         return Array(repeating: line, count: 10).joined(separator: "\n")
+    }
+
+    // MARK: - 实时刷新率文本
+
+    /// 文本模式下的实时刷新率文案。行数与 originalPiPText 一致（10 行），滚动行程与循环节奏不变。
+    private var frameRatePiPText: String {
+        let value = measuredPiPFPS > 0 ? "\(measuredPiPFPS)Hz" : "--Hz"
+        return Array(repeating: value, count: 10).joined(separator: "\n")
+    }
+
+    /// 仅在数值变化时重写 textView.text，避免每帧触发排版；写入后恢复滚动位置，避免画面跳动。
+    private func applyFrameRateText(force: Bool) {
+        guard let textView else { return }
+        let text = frameRatePiPText
+        guard force || text != lastRenderedFrameRateText else { return }
+        lastRenderedFrameRateText = text
+        let offset = textView.contentOffset
+        textView.text = text
+        textView.contentOffset = offset
+    }
+
+    private func startFrameRateTextRefresh() {
+        guard frameRateTextTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, target: self, selector: #selector(refreshFrameRateText), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        frameRateTextTimer = timer
+        AppDebugLogger.log("PiP frame-rate text timer started, interval=0.5s")
+    }
+
+    private func stopFrameRateTextRefresh() {
+        frameRateTextTimer?.invalidate()
+        frameRateTextTimer = nil
+        lastRenderedFrameRateText = ""
+    }
+
+    @objc private func refreshFrameRateText() {
+        guard !shouldRenderClockMode, shouldRunPiPContentUpdates else {
+            stopFrameRateTextRefresh()
+            return
+        }
+        applyFrameRateText(force: false)
+    }
+
+    /// 文本模式没有 clockDisplayLink，需要一条独立探针按屏幕上限节拍读时间戳，才能拿到真实刷新率。
+    private func startFrameRateProbe() {
+        guard fpsProbeDisplayLink == nil else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        let probe = CADisplayLink(target: self, selector: #selector(updateFPSProbe(_:)))
+        configureForClockRefreshRate(probe)
+        probe.add(to: .main, forMode: .common)
+        fpsProbeDisplayLink = probe
+        AppDebugLogger.log("PiP frame-rate probe started, measured=\(measuredPiPFPS), maxHz=\(UIScreen.main.maximumFramesPerSecond)")
     }
 
     private func togglePiP() {
@@ -3898,6 +3952,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
 
     private func stopClockTimer() {
         let hadClockTimer = clockDisplayLink != nil || fpsProbeDisplayLink != nil || clockRenderTimer != nil
+        stopFrameRateTextRefresh()
         clockDisplayLink?.invalidate()
         clockDisplayLink = nil
         fpsProbeDisplayLink?.invalidate()
@@ -4033,7 +4088,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
     // FPS 探针：只读时间戳，不修改任何 CALayer/UIView，不触发合成器
     // 强制 120 开启时保留低频采样，关闭时改回 clockDisplayLink 实测。
     @objc private func updateFPSProbe(_ displayLink: CADisplayLink) {
-        guard shouldRenderClockMode, shouldRunPiPContentUpdates else {
+        guard shouldRenderClockMode || frameRateTextTimer != nil, shouldRunPiPContentUpdates else {
             fpsProbeDisplayLink?.invalidate()
             fpsProbeDisplayLink = nil
             return
@@ -5222,6 +5277,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         if isHiddenReferenceSession {
             stopDisplayLinks()
             stopClockTimer()
+            stopFrameRateTextRefresh()
             applyHiddenReferenceContentAppearance()
             configureHiddenReferenceRenderProbe(reason: "content mode or height changed")
             return
@@ -5230,6 +5286,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         if shouldUsePlayerLayerPiPCompatibility && !shouldAttachCustomViewInPlayerLayerPiP {
             stopDisplayLinks()
             stopClockTimer()
+            stopFrameRateTextRefresh()
             customView?.removeFromSuperview()
             textView.isHidden = true
             clockLabel?.isHidden = true
@@ -5239,11 +5296,13 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         if isPiPVisuallyHidden {
             stopDisplayLinks()
             stopClockTimer()
+            stopFrameRateTextRefresh()
             applyStableVideoCallHiddenSurface()
             return
         }
         if shouldRenderClockMode {
             stopDisplayLinks()
+            stopFrameRateTextRefresh()
             customView?.backgroundColor = .white
             customView?.layer.backgroundColor = UIColor.white.cgColor
             customView?.layer.opacity = 1
@@ -5301,7 +5360,7 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         videoCallContentController?.view.layer.isOpaque = false
         textView.isHidden = false
         textView.alpha = 1
-        textView.text = originalPiPText
+        applyFrameRateText(force: true)
         textView.backgroundColor = .black
         textView.layer.backgroundColor = UIColor.black.cgColor
         textView.layer.opacity = 1
@@ -5315,6 +5374,8 @@ class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
         } else {
             stopDisplayLinks()
         }
+        startFrameRateProbe()
+        startFrameRateTextRefresh()
     }
 
     private func updateClockAppearance() {
